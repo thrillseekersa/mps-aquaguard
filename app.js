@@ -4,7 +4,9 @@
 //   2. Web Bluetooth (BLE) Live STEM Demo + Wi-Fi Hotspot Pairing + Radio Power Controls
 //   3. Built-in 7-Day Offline Demo Mode
 
-const STORAGE_KEY = "mps_aquaguard_v1";
+const STORAGE_KEY     = "mps_aquaguard_v1";
+const CHARGE_LOG_KEY  = "mps_aquaguard_charge_log_v1";
+const CHARGE_MODE_KEY = "mps_aquaguard_charge_mode_v1";
 
 const BLE_SERVICE_UUID    = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 const BLE_CHAR_TELEM_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
@@ -19,7 +21,10 @@ const DEFAULT_SETTINGS = {
 
 let settings = loadSettings();
 let activeMetric = "ph";
+let activeChargeMode = loadChargeMode();
 let records = [];
+let chargeLog = loadChargeLog();
+let demoChargeLog = [];
 let bleLiveRecord = null;
 
 // Web Bluetooth state
@@ -51,10 +56,19 @@ function evaluateTemp(tempC, ok) {
 }
 
 function evaluateBattery(pct, volts) {
-  if (volts === null || pct === null || volts <= 0) return { label: "Optional / Off", cls: "q-warn" };
-  if (pct >= 35) return { label: "Healthy", cls: "q-good" };
-  if (pct >= 15) return { label: "Low", cls: "q-warn" };
+  const hasPct = pct !== null && pct !== undefined && !Number.isNaN(pct);
+  const hasVolts = volts !== null && volts !== undefined && volts > 0;
+  if (!hasPct && !hasVolts) return { label: "Unavailable", cls: "q-warn" };
+  const level = hasPct ? pct : Math.round(((volts - 3.2) / 1.0) * 100);
+  if (level >= 35) return { label: "Healthy", cls: "q-good" };
+  if (level >= 15) return { label: "Low", cls: "q-warn" };
   return { label: "Critical", cls: "q-bad" };
+}
+
+function formatChargeState(cs) {
+  if (cs === 2) return { label: "✅ Full", short: "Full", cls: "charge-full" };
+  if (cs === 1) return { label: "⚡ Charging", short: "Charging", cls: "charge-chg" };
+  return { label: "🔋 Discharging", short: "Discharging", cls: "charge-dis" };
 }
 
 function classifyWater(tds) {
@@ -98,10 +112,78 @@ function saveSettings(next) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
 }
 
+function loadChargeMode() {
+  try {
+    const m = localStorage.getItem(CHARGE_MODE_KEY);
+    return ["auto", "solar", "direct", "battery"].includes(m) ? m : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+function saveChargeMode(mode) {
+  activeChargeMode = mode;
+  localStorage.setItem(CHARGE_MODE_KEY, mode);
+}
+
+function loadChargeLog() {
+  try {
+    const raw = localStorage.getItem(CHARGE_LOG_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveChargeLog() {
+  if (chargeLog.length > 500) {
+    chargeLog = chargeLog.slice(-500);
+  }
+  localStorage.setItem(CHARGE_LOG_KEY, JSON.stringify(chargeLog));
+}
+
+function resolveSourceTag(chargeState) {
+  if (activeChargeMode === "solar" || activeChargeMode === "direct" || activeChargeMode === "battery") {
+    return activeChargeMode;
+  }
+  return chargeState > 0 ? "solar" : "battery";
+}
+
+function recordChargePoint(rec, forceAppend = false) {
+  if (settings.useDemo) return;
+  if (rec.battPct === null || rec.battPct === undefined || Number.isNaN(rec.battPct)) return;
+
+  const ts = rec.timestamp.getTime();
+  const last = chargeLog.length ? chargeLog[chargeLog.length - 1] : null;
+  const nearDuplicate = chargeLog.some(item => Math.abs(item.ts - ts) < 10000);
+  if (nearDuplicate && !forceAppend) return;
+
+  if (!forceAppend && rec.bleSource && last) {
+    const samePct = last.pct === rec.battPct;
+    const sameCs = (last.chargeState || 0) === (rec.chargeState || 0);
+    const within5Min = (ts - last.ts) < 300000;
+    if (samePct && sameCs && within5Min) return;
+  }
+
+  chargeLog.push({
+    id: `${ts}_${Math.random().toString(36).slice(2, 7)}`,
+    ts,
+    pct: rec.battPct,
+    volts: rec.battOk && rec.battVolts ? +rec.battVolts.toFixed(2) : null,
+    chargeState: rec.chargeState || 0,
+    source: resolveSourceTag(rec.chargeState || 0),
+    link: linkShort(rec)
+  });
+  chargeLog.sort((a, b) => a.ts - b.ts);
+  saveChargeLog();
+}
+
 // ---- Demo Generator: 7 Days of 3-Hour Readings ----
 function generateDemoData(count = 56) {
   const now = Date.now();
   const out = [];
+  demoChargeLog = [];
   for (let i = count - 1; i >= 0; i--) {
     const t = new Date(now - i * 3 * 60 * 60 * 1000);
     const hour = t.getHours();
@@ -112,10 +194,27 @@ function generateDemoData(count = 56) {
     const tdsPpm = Math.round(240 + Math.sin(i * 0.18) * 20 + ((count - i) % 8) * 1.5);
     const ecUsCm = +(tdsPpm * 2.0).toFixed(1);
 
-    const battPct = Math.max(58, Math.min(99, Math.round(78 + 18 * sunCycle)));
-    const battVolts = +(3.2 + (battPct / 100) * 1.0).toFixed(2);
+    // Simulate a 6h Direct bench test early in week + Solar daytime charging thereafter
+    let battPct;
+    let chargeState = 0;
+    let demoSource = "battery";
+    if (i >= count - 3) {
+      // Bench Direct USB-C charge demo points (50% -> 75% -> 100%)
+      const step = count - 1 - i;
+      battPct = [50, 75, 100][step] ?? 75;
+      chargeState = battPct === 100 ? 2 : 1;
+      demoSource = "direct";
+    } else if (hour >= 9 && hour <= 15) {
+      battPct = hour >= 14 ? 100 : 75;
+      chargeState = battPct === 100 ? 2 : 1;
+      demoSource = "solar";
+    } else {
+      battPct = hour >= 21 || hour <= 5 ? 50 : 75;
+      chargeState = 0;
+      demoSource = "battery";
+    }
 
-    out.push({
+    const rec = {
       timestamp: t,
       phOk: true,
       ph,
@@ -124,12 +223,23 @@ function generateDemoData(count = 56) {
       ecUsCm,
       tempOk: true,
       tempC,
-      battOk: true,
-      battVolts,
+      battOk: false,
+      battVolts: null,
       battPct,
+      chargeState,
       manualBtn: i === 0 || i === 19,
       signal: i % 4 === 0 ? -61 : 18 + (i % 6),
       bleSource: false
+    };
+    out.push(rec);
+    demoChargeLog.push({
+      id: `demo_${i}`,
+      ts: t.getTime(),
+      pct: battPct,
+      volts: null,
+      chargeState,
+      source: demoSource,
+      link: linkShort(rec)
     });
   }
   return out;
@@ -168,6 +278,7 @@ async function fetchThingSpeakData(resultsCount = 200) {
       const tdsOk = mask !== null ? (mask & 2) !== 0 : tdsRaw !== null;
       const tempOk = mask !== null ? (mask & 4) !== 0 : tempRaw !== null;
       const manualBtn = mask !== null ? (mask & 8) !== 0 : false;
+      const chargeState = mask !== null ? ((mask & 32) !== 0 ? 2 : ((mask & 16) !== 0 ? 1 : 0)) : 0;
 
       return {
         timestamp: new Date(f.created_at),
@@ -181,6 +292,7 @@ async function fetchThingSpeakData(resultsCount = 200) {
         battOk: battVRaw !== null && !Number.isNaN(battVRaw) && battVRaw > 0,
         battVolts: battVRaw !== null && !Number.isNaN(battVRaw) ? battVRaw : null,
         battPct: battPctRaw !== null && !Number.isNaN(battPctRaw) ? battPctRaw : null,
+        chargeState,
         manualBtn,
         signal: sigRaw !== null && !Number.isNaN(sigRaw) ? sigRaw : null,
         bleSource: false
@@ -324,10 +436,13 @@ function handleBleTelemetryPayload(jsonStr) {
       battOk: d.bv !== null && d.bv > 0,
       battVolts: d.bv,
       battPct: d.bp,
+      chargeState: typeof d.cs === "number" ? d.cs : 0,
       manualBtn: true,
       signal: d.wu === 1 ? d.rssi : null,
       bleSource: true
     };
+
+    recordChargePoint(bleLiveRecord, false);
 
     // Append live demo point for smooth live chart streaming (cap in-memory growth)
     records.push(bleLiveRecord);
@@ -412,11 +527,33 @@ function renderDashboard() {
     tempF !== null ? `${tempF.toFixed(1)} °F • Active TDS compensation` : "Unplugged — using 25.0 °C fallback";
   document.getElementById("tempMarker").style.left = `${latest.tempOk && latest.tempC !== null ? clamp((latest.tempC / 40) * 100, 2, 98) : 62}%`;
 
-  document.getElementById("battPctVal").textContent = latest.battOk && latest.battPct !== null ? latest.battPct : "--";
+  const hasBattPct = latest.battPct !== null && latest.battPct !== undefined && !Number.isNaN(latest.battPct);
+  const chargeInfo = formatChargeState(latest.chargeState || 0);
+  document.getElementById("battPctVal").textContent = hasBattPct ? latest.battPct : "--";
   setBadge("battBadge", battEval);
-  document.getElementById("battSub").textContent =
-    latest.battOk ? `Voltage: ${latest.battVolts.toFixed(2)} V • 1× 18650 Li-ion + Solar` : "Optional VN voltage divider not wired";
-  document.getElementById("battMarker").style.left = `${latest.battOk ? clamp(latest.battPct, 2, 98) : 50}%`;
+  const chargeBadgeEl = document.getElementById("chargeBadge");
+  chargeBadgeEl.textContent = chargeInfo.label;
+  chargeBadgeEl.className = `charge-badge ${chargeInfo.cls}`;
+
+  const segs = document.querySelectorAll("#battGauge .batt-seg");
+  const thresholds = [10, 35, 65, 90];
+  const segClass = !hasBattPct ? "" : latest.battPct >= 50 ? "on-good" : latest.battPct >= 25 ? "on-warn" : "on-bad";
+  segs.forEach((seg, idx) => {
+    seg.className = "batt-seg";
+    if (hasBattPct && latest.battPct >= thresholds[idx]) {
+      seg.classList.add(segClass);
+      if (latest.chargeState === 1) seg.classList.add("charging");
+    } else if (latest.chargeState === 1 && idx === 0) {
+      seg.classList.add("on-warn", "charging");
+    }
+  });
+
+  document.getElementById("battSub").textContent = latest.battOk
+    ? `Voltage: ${latest.battVolts.toFixed(2)} V • ${chargeInfo.short}`
+    : hasBattPct
+      ? `IP5306 Onboard Fuel Gauge • ${chargeInfo.short}`
+      : "Battery telemetry unavailable";
+  document.getElementById("battMarker").style.left = `${hasBattPct ? clamp(latest.battPct, 2, 98) : 50}%`;
 
   if (latest.phOk && latest.ph !== null) {
     const deltaPh = latest.ph - 7.0;
@@ -435,12 +572,16 @@ function renderDashboard() {
   document.getElementById("specProbes").textContent =
     `pH: ${latest.phOk ? "OK" : "Off"} | TDS: ${latest.tdsOk ? "OK" : "Off"} | Temp: ${latest.tempOk ? "OK" : "Off"}`;
 
-  document.getElementById("specBatt").textContent = latest.battOk ? `${latest.battVolts.toFixed(2)} V (${latest.battPct}%)` : "Not wired (optional VN pin)";
+  document.getElementById("specBatt").textContent = hasBattPct
+    ? (latest.battOk ? `${latest.battPct}% (${latest.battVolts.toFixed(2)} V)` : `${latest.battPct}% (IP5306 Fuel Gauge)`)
+    : "Unavailable";
+  document.getElementById("specCharge").textContent = chargeInfo.label;
   document.getElementById("specTrigger").textContent =
     latest.bleSource ? "Live Bluetooth Demo Stream" : latest.manualBtn ? "Manual Push Button (GPIO 35)" : "Scheduled 3-Hour Deep Sleep";
   document.getElementById("specSignal").textContent = formatSignal(latest.signal);
 
   renderChart();
+  renderBatteryComparison();
   renderLogTable();
 }
 
@@ -463,10 +604,10 @@ function renderChart() {
   tooltip.classList.add("hidden");
 
   const meta = {
-    ph:   { key: "ph",        unit: "pH",  min: 4,   max: 10,  safeMin: 6.5, safeMax: 8.5, color: "#6d28d9", bandLabel: "6.5 – 8.5 pH" },
-    tds:  { key: "tdsPpm",    unit: "ppm", min: 0,   max: 700, safeMin: 0,   safeMax: 500, color: "#0284c7", bandLabel: "0 – 500 ppm" },
-    temp: { key: "tempC",     unit: "°C",  min: 0,   max: 35,  safeMin: 10,  safeMax: 28,  color: "#ea580c", bandLabel: "10 – 28 °C" },
-    batt: { key: "battVolts", unit: "V",   min: 3.0, max: 4.3, safeMin: 3.4, safeMax: 4.2, color: "#15803d", bandLabel: "3.4 – 4.2 V" }
+    ph:   { key: "ph",      unit: "pH",  min: 4, max: 10,  safeMin: 6.5, safeMax: 8.5, color: "#6d28d9", bandLabel: "6.5 – 8.5 pH" },
+    tds:  { key: "tdsPpm",  unit: "ppm", min: 0, max: 700, safeMin: 0,   safeMax: 500, color: "#0284c7", bandLabel: "0 – 500 ppm" },
+    temp: { key: "tempC",   unit: "°C",  min: 0, max: 35,  safeMin: 10,  safeMax: 28,  color: "#ea580c", bandLabel: "10 – 28 °C" },
+    batt: { key: "battPct", unit: "%",   min: 0, max: 100, safeMin: 25,  safeMax: 100, color: "#15803d", bandLabel: "25 – 100%" }
   }[activeMetric];
 
   const validPairs = slice
@@ -486,16 +627,18 @@ function renderChart() {
   const vMin = Math.min(...vals);
   const vMax = Math.max(...vals);
   const vAvg = vals.reduce((a, b) => a + b, 0) / vals.length;
+  const dec = activeMetric === "tds" || activeMetric === "batt" ? 0 : 2;
 
-  document.getElementById("statMin").textContent = `${vMin.toFixed(activeMetric === "tds" ? 0 : 2)} ${meta.unit}`;
-  document.getElementById("statAvg").textContent = `${vAvg.toFixed(activeMetric === "tds" ? 0 : 2)} ${meta.unit}`;
-  document.getElementById("statMax").textContent = `${vMax.toFixed(activeMetric === "tds" ? 0 : 2)} ${meta.unit}`;
+  document.getElementById("statMin").textContent = `${vMin.toFixed(dec)} ${meta.unit}`;
+  document.getElementById("statAvg").textContent = `${vAvg.toFixed(dec)} ${meta.unit}`;
+  document.getElementById("statMax").textContent = `${vMax.toFixed(dec)} ${meta.unit}`;
   document.getElementById("statBand").textContent = meta.bandLabel;
 
   let yLow = Math.min(meta.min, vMin);
   let yHigh = Math.max(meta.max, vMax);
-  if (activeMetric === "tds") { yLow = 0; yHigh = Math.max(600, Math.ceil(vMax / 100) * 100); }
-  if (activeMetric === "ph")  { yLow = 4; yHigh = 10; if (vMin < 4 || vMax > 10) { yLow = 0; yHigh = 14; } }
+  if (activeMetric === "tds")  { yLow = 0; yHigh = Math.max(600, Math.ceil(vMax / 100) * 100); }
+  if (activeMetric === "ph")   { yLow = 4; yHigh = 10; if (vMin < 4 || vMax > 10) { yLow = 0; yHigh = 14; } }
+  if (activeMetric === "batt") { yLow = 0; yHigh = 100; }
 
   const W = 880, H = 280;
   const pad = { top: 20, right: 24, bottom: 36, left: 54 };
@@ -517,7 +660,7 @@ function renderChart() {
     const val = yLow + ((yHigh - yLow) * i) / 4;
     const y = yOf(val);
     html += `<line x1="${pad.left}" y1="${y}" x2="${W - pad.right}" y2="${y}" stroke="#cbd5e1" stroke-dasharray="4 4" />`;
-    html += `<text x="${pad.left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="#475569">${val.toFixed(activeMetric === "tds" ? 0 : 1)}</text>`;
+    html += `<text x="${pad.left - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="#475569">${val.toFixed(activeMetric === "tds" || activeMetric === "batt" ? 0 : 1)}</text>`;
   }
 
   const pts = validPairs.map(p => ({ x: xOf(p.idx), y: yOf(p.val), rec: p.r }));
@@ -560,7 +703,8 @@ function showTooltip(event, rec) {
   const phStr = rec.phOk && rec.ph !== null ? rec.ph.toFixed(2) : "Off";
   const tdsStr = rec.tdsOk && rec.tdsPpm !== null ? `${Math.round(rec.tdsPpm)} ppm` : "Off";
   const tempStr = rec.tempOk && rec.tempC !== null ? `${rec.tempC.toFixed(1)} °C` : "Off";
-  const battStr = rec.battOk ? `${rec.battVolts.toFixed(2)} V` : "--";
+  const chgShort = formatChargeState(rec.chargeState || 0).short;
+  const battStr = rec.battPct !== null && rec.battPct !== undefined ? `${rec.battPct}% (${chgShort})` : "--";
 
   tooltip.innerHTML = `
     <strong>${rec.timestamp.toLocaleString()}</strong> (${linkShort(rec)})<br/>
@@ -573,6 +717,175 @@ function showTooltip(event, rec) {
   const y = Math.max(10, event.clientY - rect.top - 66);
   tooltip.style.left = `${x}px`;
   tooltip.style.top = `${y}px`;
+}
+
+// ---- Battery & Charging Effectiveness Comparison ----
+function formatDurationHrs(hrs) {
+  if (!hrs || hrs <= 0) return "0m";
+  const mins = Math.round(hrs * 60);
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+function summarizeSourceEffectiveness(logArr, targetSource) {
+  let totalDelta = 0;
+  let totalHrs = 0;
+  let points = 0;
+
+  let i = 0;
+  while (i < logArr.length) {
+    if (logArr[i].source !== targetSource) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < logArr.length && logArr[j + 1].source === targetSource) {
+      j++;
+    }
+    points += (j - i + 1);
+    if (j > i) {
+      const dtHr = (logArr[j].ts - logArr[i].ts) / 3600000;
+      if (dtHr >= 0.005) {
+        totalDelta += (logArr[j].pct - logArr[i].pct);
+        totalHrs += dtHr;
+      }
+    }
+    i = j + 1;
+  }
+
+  return {
+    points,
+    totalDelta,
+    totalHrs,
+    ratePerHr: totalHrs > 0 ? totalDelta / totalHrs : null
+  };
+}
+
+function sourceBadgeLabel(src) {
+  if (src === "solar") return "☀ Solar";
+  if (src === "direct") return "🔌 Direct";
+  return "🔋 Battery";
+}
+
+function renderBatteryComparison() {
+  const activeLog = (settings.useDemo ? demoChargeLog : chargeLog).slice().sort((a, b) => a.ts - b.ts);
+
+  // Sync active test mode buttons
+  document.querySelectorAll("#chargeSourceGroup .seg-btn").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.source === activeChargeMode);
+  });
+
+  const solarStats = summarizeSourceEffectiveness(activeLog, "solar");
+  const directStats = summarizeSourceEffectiveness(activeLog, "direct");
+
+  document.getElementById("solarRateVal").textContent =
+    solarStats.ratePerHr !== null ? `${solarStats.ratePerHr >= 0 ? "+" : ""}${solarStats.ratePerHr.toFixed(1)} %/hr` : "-- %/hr";
+  document.getElementById("solarMetaVal").textContent = solarStats.points
+    ? `${solarStats.points} pts • Net ${solarStats.totalDelta >= 0 ? "+" : ""}${solarStats.totalDelta}% over ${formatDurationHrs(solarStats.totalHrs)}`
+    : "No solar test points tagged yet";
+
+  document.getElementById("directRateVal").textContent =
+    directStats.ratePerHr !== null ? `${directStats.ratePerHr >= 0 ? "+" : ""}${directStats.ratePerHr.toFixed(1)} %/hr` : "-- %/hr";
+  document.getElementById("directMetaVal").textContent = directStats.points
+    ? `${directStats.points} pts • Net ${directStats.totalDelta >= 0 ? "+" : ""}${directStats.totalDelta}% over ${formatDurationHrs(directStats.totalHrs)}`
+    : "No direct charge points tagged yet";
+
+  const ratioEl = document.getElementById("compareRatioVal");
+  const sumEl = document.getElementById("compareSummaryVal");
+  if (solarStats.ratePerHr !== null && directStats.ratePerHr !== null && solarStats.ratePerHr > 0 && directStats.ratePerHr > 0) {
+    const pctOfDirect = (solarStats.ratePerHr / directStats.ratePerHr) * 100;
+    ratioEl.textContent = `Solar = ${pctOfDirect.toFixed(0)}% of Direct`;
+    if (directStats.ratePerHr >= solarStats.ratePerHr) {
+      sumEl.textContent = `Direct USB-C (${directStats.ratePerHr.toFixed(1)}%/hr) charged ${(directStats.ratePerHr / solarStats.ratePerHr).toFixed(1)}× faster than Solar (${solarStats.ratePerHr.toFixed(1)}%/hr).`;
+    } else {
+      sumEl.textContent = `Solar (${solarStats.ratePerHr.toFixed(1)}%/hr) matched/exceeded Direct (${directStats.ratePerHr.toFixed(1)}%/hr) in this window.`;
+    }
+  } else {
+    ratioEl.textContent = "Need Both Tests";
+    sumEl.textContent = "Select ☀ Solar Test or 🔌 Direct Test when plugging into USB-C (at least 2 points each), or tap row badges below to tag.";
+  }
+
+  const tbody = document.getElementById("battLogTableBody");
+  if (!activeLog.length) {
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#64748b">No battery charge points logged yet. Connect via BLE or refresh cloud readings.</td></tr>`;
+    return;
+  }
+
+  // Compute Δ% and rate vs previous point, then show newest first (up to 40)
+  const enriched = activeLog.map((entry, idx) => {
+    const prev = idx > 0 ? activeLog[idx - 1] : null;
+    const delta = prev ? entry.pct - prev.pct : null;
+    const dtHr = prev ? (entry.ts - prev.ts) / 3600000 : 0;
+    const rate = prev && dtHr >= 0.005 ? delta / dtHr : null;
+    return { ...entry, delta, rate };
+  });
+
+  tbody.innerHTML = enriched.slice(-40).reverse().map(row => {
+    const cs = formatChargeState(row.chargeState || 0);
+    const deltaHtml = row.delta === null
+      ? "--"
+      : row.delta > 0
+        ? `<span class="delta-up">+${row.delta}%</span>`
+        : row.delta < 0
+          ? `<span class="delta-dn">${row.delta}%</span>`
+          : "0%";
+    const rateStr = row.rate === null ? "--" : `${row.rate >= 0 ? "+" : ""}${row.rate.toFixed(1)} %/hr`;
+
+    return `
+      <tr>
+        <td>${new Date(row.ts).toLocaleString()}</td>
+        <td><strong>${row.pct}%</strong>${row.volts ? ` <small>(${row.volts.toFixed(2)} V)</small>` : ""}</td>
+        <td>${deltaHtml}</td>
+        <td><span class="charge-badge ${cs.cls}">${cs.label}</span></td>
+        <td><button type="button" class="src-tag-btn src-${row.source}" data-id="${row.id}">${sourceBadgeLabel(row.source)}</button></td>
+        <td>${rateStr}</td>
+        <td>${row.link || "--"}</td>
+      </tr>
+    `;
+  }).join("");
+
+  if (!settings.useDemo) {
+    tbody.querySelectorAll(".src-tag-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const order = ["solar", "direct", "battery"];
+        const item = chargeLog.find(x => x.id === btn.dataset.id);
+        if (!item) return;
+        const nextSrc = order[(order.indexOf(item.source) + 1) % order.length];
+        item.source = nextSrc;
+        saveChargeLog();
+        renderBatteryComparison();
+      });
+    });
+  }
+}
+
+function exportChargeCSV() {
+  const activeLog = (settings.useDemo ? demoChargeLog : chargeLog).slice().sort((a, b) => a.ts - b.ts);
+  if (!activeLog.length) return;
+  const header = "Timestamp,Battery_Pct,Battery_V,Charging_Status,Test_Source,Link\n";
+  const rows = activeLog.map(r =>
+    [
+      new Date(r.ts).toISOString(),
+      r.pct,
+      r.volts ?? "",
+      formatChargeState(r.chargeState || 0).short,
+      r.source,
+      r.link || ""
+    ].join(",")
+  ).join("\n");
+
+  const csvString = header + rows;
+  const filename = `mps-aquaguard-charging-${new Date().toISOString().slice(0, 10)}.csv`;
+  if (window.AndroidBridge) {
+    window.AndroidBridge.saveCsv(filename, csvString);
+    return;
+  }
+  const blob = new Blob([csvString], { type: "text/csv;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
 }
 
 // ---- Table & CSV Export ----
@@ -593,7 +906,10 @@ function renderLogTable() {
       overall = { label: "Probes Off", cls: "q-warn" };
     }
 
-    const battText = r.battOk ? `${r.battVolts.toFixed(2)} V (${r.battPct}%)` : "--";
+    const chgShort = formatChargeState(r.chargeState || 0).short;
+    const battText = r.battPct !== null && r.battPct !== undefined
+      ? (r.battOk ? `${r.battPct}% (${r.battVolts.toFixed(2)}V) • ${chgShort}` : `${r.battPct}% • ${chgShort}`)
+      : "--";
     const trigText = `${r.bleSource ? "BLE" : r.manualBtn ? "Btn" : "3h"} • ${linkShort(r)}`;
 
     return `
@@ -613,7 +929,7 @@ function renderLogTable() {
 
 function exportCSV() {
   if (!records.length) return;
-  const header = "Timestamp,pH,TDS_ppm,EC_uScm,Temp_C,Battery_V,Battery_Pct,Link,Signal\n";
+  const header = "Timestamp,pH,TDS_ppm,EC_uScm,Temp_C,Battery_V,Battery_Pct,Charging_Status,Link,Signal\n";
   const rows = records.map(r =>
     [
       r.timestamp.toISOString(),
@@ -622,7 +938,8 @@ function exportCSV() {
       r.tdsOk && r.ecUsCm !== null ? r.ecUsCm.toFixed(1) : "",
       r.tempOk && r.tempC !== null ? r.tempC.toFixed(2) : "",
       r.battOk ? r.battVolts.toFixed(2) : "",
-      r.battOk ? r.battPct : "",
+      r.battPct !== null && r.battPct !== undefined ? r.battPct : "",
+      formatChargeState(r.chargeState || 0).short,
       linkShort(r),
       r.signal ?? ""
     ].join(",")
@@ -653,6 +970,7 @@ async function refreshData() {
 
   try {
     records = await fetchThingSpeakData(200);
+    records.forEach(r => recordChargePoint(r, false));
     renderDashboard();
   } catch (err) {
     if (!bleConnected) {
@@ -662,6 +980,7 @@ async function refreshData() {
         `${err.message} — Click "Connect Bluetooth" for instant live demo/hotspot pairing, or switch to Demo Data.`;
     }
     renderChart();
+    renderBatteryComparison();
     renderLogTable();
   }
 }
@@ -726,13 +1045,42 @@ document.getElementById("damModeBtn").addEventListener("click", async () => {
   await sendBleCommand("RADIOS|0|0|1|0");
 });
 
-document.querySelectorAll(".seg-btn").forEach(btn => {
+document.querySelectorAll(".chart-controls .seg-btn").forEach(btn => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".seg-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".chart-controls .seg-btn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     activeMetric = btn.dataset.metric;
     renderChart();
   });
+});
+
+document.querySelectorAll("#chargeSourceGroup .seg-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    saveChargeMode(btn.dataset.source);
+    renderBatteryComparison();
+  });
+});
+
+document.getElementById("logBattSnapBtn").addEventListener("click", () => {
+  if (settings.useDemo) {
+    alert("Switch off Demo Data in Cloud / Demo settings to log live boat readings.");
+    return;
+  }
+  const latest = bleLiveRecord || (records.length ? records[records.length - 1] : null);
+  if (!latest || latest.battPct === null || latest.battPct === undefined) {
+    alert("No battery reading available yet. Connect via Bluetooth or refresh cloud data first.");
+    return;
+  }
+  recordChargePoint({ ...latest, timestamp: new Date() }, true);
+  renderBatteryComparison();
+});
+
+document.getElementById("exportBattCsvBtn").addEventListener("click", exportChargeCSV);
+document.getElementById("clearBattLogBtn").addEventListener("click", () => {
+  if (!confirm("Clear your saved Solar vs. Direct charging test log?")) return;
+  chargeLog = [];
+  saveChargeLog();
+  renderBatteryComparison();
 });
 
 document.getElementById("rangeSelect").addEventListener("change", renderChart);
