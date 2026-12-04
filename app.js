@@ -33,10 +33,10 @@ let bleTelemChar = null;
 let bleCmdChar = null;
 let bleConnected = false;
 
-// ---- 2-Point Inverted pH Calibration (Buffer 7.01 -> raw 9.95, Buffer 4.01 -> raw 12.50) ----
+// ---- 2-Point Inverted pH Calibration (Buffer 7.01 -> raw 9.95, Buffer 4.01 -> raw 11.276) ----
 const PH_CAL_RAW_7  = 9.95;
 const PH_CAL_TRUE_7 = 7.01;
-const PH_CAL_RAW_4  = 12.50;
+const PH_CAL_RAW_4  = 11.276;
 const PH_CAL_TRUE_4 = 4.01;
 
 function calibratePH(rawPh) {
