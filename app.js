@@ -33,6 +33,19 @@ let bleTelemChar = null;
 let bleCmdChar = null;
 let bleConnected = false;
 
+// ---- 2-Point Inverted pH Calibration (Buffer 7.01 -> raw 9.95, Buffer 4.01 -> raw 12.50) ----
+const PH_CAL_RAW_7  = 9.95;
+const PH_CAL_TRUE_7 = 7.01;
+const PH_CAL_RAW_4  = 12.50;
+const PH_CAL_TRUE_4 = 4.01;
+
+function calibratePH(rawPh) {
+  if (rawPh === null || rawPh === undefined || Number.isNaN(rawPh)) return null;
+  const slope = (PH_CAL_TRUE_4 - PH_CAL_TRUE_7) / (PH_CAL_RAW_4 - PH_CAL_RAW_7);
+  const val = PH_CAL_TRUE_7 + slope * (rawPh - PH_CAL_RAW_7);
+  return +clamp(val, 0, 14).toFixed(2);
+}
+
 // ---- Evaluation Thresholds ----
 function evaluatePH(ph, ok) {
   if (!ok || ph === null) return { label: "Disconnected", cls: "q-warn" };
@@ -283,7 +296,7 @@ async function fetchThingSpeakData(resultsCount = 200) {
       return {
         timestamp: new Date(f.created_at),
         phOk,
-        ph: phOk && phRaw !== null && !Number.isNaN(phRaw) ? phRaw : null,
+        ph: phOk && phRaw !== null && !Number.isNaN(phRaw) ? calibratePH(phRaw) : null,
         tdsOk,
         tdsPpm: tdsOk && tdsRaw !== null && !Number.isNaN(tdsRaw) ? tdsRaw : null,
         ecUsCm: tdsOk && ecRaw !== null && !Number.isNaN(ecRaw) ? ecRaw : null,
@@ -424,10 +437,11 @@ function handleBleTelemetryPayload(jsonStr) {
       pairStatus.style.color = "#334155";
     }
 
+    const phOk = (mask & 1) !== 0 && d.ph !== null;
     bleLiveRecord = {
       timestamp: new Date(),
-      phOk: (mask & 1) !== 0 && d.ph !== null,
-      ph: d.ph,
+      phOk,
+      ph: phOk ? calibratePH(d.ph) : null,
       tdsOk: (mask & 2) !== 0 && d.tds !== null,
       tdsPpm: d.tds,
       ecUsCm: d.ec,
